@@ -5,15 +5,18 @@ import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.ParcelUuid;
+import android.os.SystemClock;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,6 +39,7 @@ public final class BtAudioPlugin implements KioskPlugin {
     private static final String UUID_A2DP_SINK = "0000110b-0000-1000-8000-00805f9b34fb";
     private static final String UUID_HANDSFREE = "0000111e-0000-1000-8000-00805f9b34fb";
     private static final String UUID_HEADSET = "00001108-0000-1000-8000-00805f9b34fb";
+    private static final long ACTION_COOLDOWN_MS = 1500L;
 
     private PluginHost host;
     private Context appContext;
@@ -49,6 +53,7 @@ public final class BtAudioPlugin implements KioskPlugin {
     private final Map<String, BluetoothDevice> switchKeyToDevice = new LinkedHashMap<>();
     private final Set<String> publishedKeys = new HashSet<>();
     private final Set<String> publishedStateSensorKeys = new HashSet<>();
+    private final Map<String, Long> lastActionMsByAddress = new HashMap<>();
 
     private final BluetoothProfile.ServiceListener profileListener = new BluetoothProfile.ServiceListener() {
         @Override
@@ -84,15 +89,15 @@ public final class BtAudioPlugin implements KioskPlugin {
         this.stopped = false;
         applySettings(settings);
         this.appContext = resolveAppContext();
-        this.adapter = BluetoothAdapter.getDefaultAdapter();
+        this.adapter = resolveBluetoothAdapter(appContext);
 
-        if (appContext != null && adapter != null) {
-            adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
-            registerReceiver();
-        } else {
+        if (appContext == null || adapter == null) {
             host.status("Bluetooth adapter or Android context unavailable", true);
+            return;
         }
 
+        adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
+        registerReceiver();
         syncDevicesAndStates();
     }
 
@@ -130,7 +135,10 @@ public final class BtAudioPlugin implements KioskPlugin {
     public void onEvent(String event, Map<String, Object> payload) throws Exception {
         if (event != null && event.startsWith("switch." + SWITCH_PREFIX) && payload != null) {
             String key = event.substring("switch.".length());
-            BluetoothDevice dev = switchKeyToDevice.get(key);
+            BluetoothDevice dev;
+            synchronized (this) {
+                dev = switchKeyToDevice.get(key);
+            }
             if (dev != null) {
                 boolean on = Boolean.TRUE.equals(payload.get("on"));
                 performA2dpActionOnDevice(on ? "connect" : "disconnect", dev);
@@ -171,6 +179,9 @@ public final class BtAudioPlugin implements KioskPlugin {
             }
             a2dpProxy = null;
         }
+        synchronized (this) {
+            lastActionMsByAddress.clear();
+        }
     }
 
     private static String extractTargetOverride(Map<String, Object> arguments) {
@@ -192,7 +203,10 @@ public final class BtAudioPlugin implements KioskPlugin {
         Set<String> currentStateKeys = new HashSet<>();
         switchKeyToDevice.clear();
 
-        String activeName = "None";
+        List<String> activeNames = new ArrayList<>();
+        StringBuilder statusSb = new StringBuilder();
+        statusSb.append("Detected audio devices (").append(audioDevices.size()).append("):\n");
+
         for (BluetoothDevice d : audioDevices) {
             String key = toSwitchKey(d.getAddress());
             currentKeys.add(key);
@@ -208,8 +222,8 @@ public final class BtAudioPlugin implements KioskPlugin {
                 }
             }
             boolean connected = (connState == BluetoothProfile.STATE_CONNECTED);
-            if (connected && "None".equals(activeName)) {
-                activeName = name;
+            if (connected) {
+                activeNames.add(name);
             }
 
             host.publishSwitch(key, name, connected);
@@ -221,6 +235,11 @@ public final class BtAudioPlugin implements KioskPlugin {
                 host.publishTextSensor(stateKey, name + " State", formatConnectionState(connState));
                 publishedStateSensorKeys.add(stateKey);
             }
+
+            statusSb.append("• ").append(name)
+                    .append(" (").append(d.getAddress()).append(")")
+                    .append(connected ? " [Connected]" : "")
+                    .append("\n");
         }
 
         // Remove switches for devices that are no longer paired
@@ -247,7 +266,11 @@ public final class BtAudioPlugin implements KioskPlugin {
             publishedStateSensorKeys.remove(oldStateKey);
         }
 
-        host.publishTextSensor(SENSOR_ACTIVE_KEY, "Active Audio Device", activeName);
+        String activeValue = activeNames.isEmpty() ? "None" : String.join(", ", activeNames);
+        if (activeValue.length() > 512) {
+            activeValue = activeValue.substring(0, 512);
+        }
+        host.publishTextSensor(SENSOR_ACTIVE_KEY, "Active Audio Device", activeValue);
         if (discoveryErr.length() > 0 && audioDevices.isEmpty()) {
             String err = discoveryErr.toString();
             this.lastSyncError = err;
@@ -257,23 +280,7 @@ public final class BtAudioPlugin implements KioskPlugin {
             host.status("No paired Bluetooth audio devices found.", false);
         } else {
             this.lastSyncError = null;
-            StringBuilder sb = new StringBuilder();
-            sb.append("Detected audio devices (").append(audioDevices.size()).append("):\n");
-            for (BluetoothDevice d : audioDevices) {
-                String name = safeDeviceName(d);
-                boolean isConn = false;
-                if (proxy != null) {
-                    try {
-                        isConn = (proxy.getConnectionState(d) == BluetoothProfile.STATE_CONNECTED);
-                    } catch (Throwable ignored) {
-                    }
-                }
-                sb.append("• ").append(name)
-                        .append(" (").append(d.getAddress()).append(")")
-                        .append(isConn ? " [Connected]" : "")
-                        .append("\n");
-            }
-            host.status(sb.toString().trim(), false);
+            host.status(statusSb.toString().trim(), false);
         }
         return audioDevices.size();
     }
@@ -426,9 +433,10 @@ public final class BtAudioPlugin implements KioskPlugin {
         }
 
         if (target == null) {
+            String safeQuery = query != null ? sanitizeName(query, "") : "";
             String err = errOut.length() > 0
                     ? "Error: " + errOut
-                    : "Error: Paired audio device not found" + (query != null ? ": " + query : "");
+                    : "Error: Paired audio device not found" + (!safeQuery.isEmpty() ? ": " + safeQuery : "");
             host.status(err, true);
             return;
         }
@@ -451,16 +459,42 @@ public final class BtAudioPlugin implements KioskPlugin {
 
         try {
             int state = proxy.getConnectionState(device);
+            String name = safeDeviceName(device);
             String op = action;
             if ("toggle".equals(action)) {
                 op = (state == BluetoothProfile.STATE_CONNECTED || state == BluetoothProfile.STATE_CONNECTING)
                         ? "disconnect" : "connect";
             }
 
+            if (("connect".equals(op) && state == BluetoothProfile.STATE_CONNECTED)
+                    || ("disconnect".equals(op) && state == BluetoothProfile.STATE_DISCONNECTED)) {
+                host.log("Device " + name + " is already " + formatConnectionState(state) + "; resyncing state");
+                syncDevicesAndStates();
+                return;
+            }
+
+            if (state == BluetoothProfile.STATE_CONNECTING || state == BluetoothProfile.STATE_DISCONNECTING) {
+                host.log("Ignoring " + op + " while " + name + " is " + formatConnectionState(state));
+                host.status("Connection change already in progress for " + name + ".", false);
+                return;
+            }
+
+            String addr = device.getAddress();
+            long now = SystemClock.elapsedRealtime();
+            synchronized (this) {
+                Long prev = addr != null ? lastActionMsByAddress.get(addr) : null;
+                if (prev != null && (now - prev) < ACTION_COOLDOWN_MS) {
+                    host.log("Ignoring rapid repeat " + op + " for " + name);
+                    return;
+                }
+                if (addr != null) {
+                    lastActionMsByAddress.put(addr, now);
+                }
+            }
+
             Method m = proxy.getClass().getMethod(op, BluetoothDevice.class);
             Object res = m.invoke(proxy, device);
             boolean ok = Boolean.TRUE.equals(res);
-            String name = safeDeviceName(device);
             String msg = (ok ? "Requested " : "Failed ") + op + " for " + name;
             host.log(msg);
             host.status(msg, !ok);
@@ -507,6 +541,18 @@ public final class BtAudioPlugin implements KioskPlugin {
         filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         appContext.registerReceiver(btReceiver, filter);
+    }
+
+    private static BluetoothAdapter resolveBluetoothAdapter(Context context) {
+        if (context == null) return null;
+        try {
+            Object svc = context.getSystemService(Context.BLUETOOTH_SERVICE);
+            if (svc instanceof BluetoothManager) {
+                return ((BluetoothManager) svc).getAdapter();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static Context resolveAppContext() {
