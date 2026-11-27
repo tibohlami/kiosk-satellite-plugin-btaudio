@@ -43,6 +43,7 @@ public final class BtAudioPlugin implements KioskPlugin {
     private volatile BluetoothA2dp a2dpProxy;
     private volatile boolean exposeDeviceStateSensors = false;
     private volatile boolean stopped = false;
+    private volatile String lastSyncError = null;
     private BroadcastReceiver btReceiver;
 
     private final Map<String, BluetoothDevice> switchKeyToDevice = new LinkedHashMap<>();
@@ -142,7 +143,12 @@ public final class BtAudioPlugin implements KioskPlugin {
             if ("refreshDevices".equals(idObj)) {
                 int count = syncDevicesAndStates();
                 if (runId != null) {
-                    host.setupResult(runId, "success", "Found " + count + " paired audio device(s).");
+                    String err = lastSyncError;
+                    if (err != null) {
+                        host.setupResult(runId, "error", err);
+                    } else {
+                        host.setupResult(runId, "success", "Found " + count + " paired audio device(s).");
+                    }
                 }
             }
         }
@@ -178,7 +184,8 @@ public final class BtAudioPlugin implements KioskPlugin {
 
     private synchronized int syncDevicesAndStates() {
         if (stopped || host == null) return 0;
-        List<BluetoothDevice> audioDevices = getPairedAudioDevices();
+        StringBuilder discoveryErr = new StringBuilder();
+        List<BluetoothDevice> audioDevices = getPairedAudioDevices(discoveryErr);
         BluetoothA2dp proxy = this.a2dpProxy;
 
         Set<String> currentKeys = new HashSet<>();
@@ -241,9 +248,15 @@ public final class BtAudioPlugin implements KioskPlugin {
         }
 
         host.publishTextSensor(SENSOR_ACTIVE_KEY, "Active Audio Device", activeName);
-        if (audioDevices.isEmpty()) {
+        if (discoveryErr.length() > 0 && audioDevices.isEmpty()) {
+            String err = discoveryErr.toString();
+            this.lastSyncError = err;
+            host.status(err, true);
+        } else if (audioDevices.isEmpty()) {
+            this.lastSyncError = null;
             host.status("No paired Bluetooth audio devices found.", false);
         } else {
+            this.lastSyncError = null;
             StringBuilder sb = new StringBuilder();
             sb.append("Detected audio devices (").append(audioDevices.size()).append("):\n");
             for (BluetoothDevice d : audioDevices) {
@@ -265,9 +278,16 @@ public final class BtAudioPlugin implements KioskPlugin {
         return audioDevices.size();
     }
 
-    private List<BluetoothDevice> getPairedAudioDevices() {
+    private List<BluetoothDevice> getPairedAudioDevices(StringBuilder errorOut) {
         List<BluetoothDevice> result = new ArrayList<>();
-        if (adapter == null) return result;
+        if (adapter == null) {
+            if (errorOut != null) errorOut.append("Bluetooth adapter unavailable.");
+            return result;
+        }
+        if (!adapter.isEnabled()) {
+            if (errorOut != null) errorOut.append("Bluetooth is turned off.");
+            return result;
+        }
         try {
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
             if (bonded != null) {
@@ -278,7 +298,18 @@ public final class BtAudioPlugin implements KioskPlugin {
                 }
             }
         } catch (Throwable t) {
-            host.log("Failed to list bonded devices: " + t.getMessage());
+            String msg = t.getClass().getSimpleName() + ": " + t.getMessage();
+            host.log("Failed to list bonded devices: " + msg);
+            if (errorOut != null) {
+                if (t instanceof SecurityException
+                        || (t.getMessage() != null && t.getMessage().contains("BLUETOOTH_CONNECT"))) {
+                    errorOut.append("Bluetooth permission required: enable Nearby devices (Bluetooth) for Kiosk Satellite in Settings > Device > Permissions Manager.");
+                } else {
+                    errorOut.append(t.getMessage() != null && !t.getMessage().isEmpty()
+                            ? t.getMessage()
+                            : t.getClass().getSimpleName());
+                }
+            }
         }
         return result;
     }
@@ -351,7 +382,8 @@ public final class BtAudioPlugin implements KioskPlugin {
     }
 
     private void performA2dpAction(String action, String query) {
-        List<BluetoothDevice> devices = getPairedAudioDevices();
+        StringBuilder errOut = new StringBuilder();
+        List<BluetoothDevice> devices = getPairedAudioDevices(errOut);
         BluetoothDevice target = null;
         if (query != null && !query.isEmpty()) {
             for (BluetoothDevice d : devices) {
@@ -394,7 +426,9 @@ public final class BtAudioPlugin implements KioskPlugin {
         }
 
         if (target == null) {
-            String err = "Error: Paired audio device not found" + (query != null ? ": " + query : "");
+            String err = errOut.length() > 0
+                    ? "Error: " + errOut
+                    : "Error: Paired audio device not found" + (query != null ? ": " + query : "");
             host.status(err, true);
             return;
         }
@@ -430,11 +464,24 @@ public final class BtAudioPlugin implements KioskPlugin {
             String msg = (ok ? "Requested " : "Failed ") + op + " for " + name;
             host.log(msg);
             host.status(msg, !ok);
-            syncDevicesAndStates();
+            if (ok) {
+                syncDevicesAndStates();
+            }
         } catch (Throwable t) {
-            String err = "Error: " + (t.getCause() != null ? t.getCause().getMessage() : t.getMessage());
-            host.log("A2DP " + action + " exception: " + err);
-            host.status(err, true);
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            String rawMsg = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+            host.log("A2DP " + action + " exception: " + cause.getClass().getSimpleName() + ": " + rawMsg);
+            String userMsg;
+            if (cause instanceof SecurityException || rawMsg.contains("BLUETOOTH_PRIVILEGED") || rawMsg.contains("BLUETOOTH_CONNECT")) {
+                if (rawMsg.contains("BLUETOOTH_PRIVILEGED")) {
+                    userMsg = "Blocked by Android: this device restricts programmatic Bluetooth audio control.";
+                } else {
+                    userMsg = "Bluetooth permission required: enable Nearby devices (Bluetooth) for Kiosk Satellite in Settings > Device > Permissions Manager.";
+                }
+            } else {
+                userMsg = "Error: " + rawMsg;
+            }
+            host.status(userMsg, true);
         }
     }
 

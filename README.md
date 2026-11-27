@@ -29,9 +29,9 @@ A native plugin for [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellit
 
 - **Minimum Android version**: Requires **Android 7.0+ (API 24)**. Older Android versions are not supported.
 - **Android 7 – 11**: Supported (tested on Android 10).
-- **Android 12+**:
-  - Requires the **Nearby devices** (`BLUETOOTH_CONNECT`) permission granted to Kiosk Satellite to list and read paired Bluetooth devices.
-  - Programmatic A2DP `connect` / `disconnect` uses Android's `BluetoothA2dp` profile APIs, which may be blocked on some Android 12+ devices or ROMs due to OS hidden-API or `BLUETOOTH_PRIVILEGED` restrictions.
+- **Android 12+**: Supported (tested on Android 14).
+  - Requires **Bluetooth** (Nearby devices / `BLUETOOTH_CONNECT`) enabled for Kiosk Satellite in **Settings > Device > Permissions Manager**.
+  - On some devices or custom ROMs, programmatic A2DP `connect` / `disconnect` may still be restricted by OS `BLUETOOTH_PRIVILEGED` or hidden-API policies.
 
 ## Installation
 
