@@ -186,10 +186,11 @@ public final class BtAudioPlugin implements KioskPlugin {
 
     private static String extractTargetOverride(Map<String, Object> arguments) {
         if (arguments == null) return null;
-        Object arg = arguments.get("arg");
-        if (arg == null) arg = arguments.get("device");
-        if (arg == null) return null;
-        String s = String.valueOf(arg).trim();
+        Object argsObj = arguments.get("args");
+        if (!(argsObj instanceof List<?>)) return null;
+        List<?> list = (List<?>) argsObj;
+        if (list.isEmpty() || list.get(0) == null) return null;
+        String s = String.valueOf(list.get(0)).trim();
         return s.isEmpty() ? null : s;
     }
 
