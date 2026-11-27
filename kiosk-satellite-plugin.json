@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "kiosk-satellite-bt-audio",
+  "name": "Bluetooth Audio",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAndroidSdk": 24,
+  "minAppVersion": "2026.10.40",
+  "entryClass": "io.github.tibohlami.ksplugins.btaudio.BtAudioPlugin",
+  "description": "Exposes a Home Assistant switch for every paired Bluetooth audio device (AirPods, headphones, speakers) to connect and disconnect A2DP audio.",
+  "author": "tibohlami",
+  "license": "Apache-2.0",
+  "icon": "icon.png",
+  "capabilities": [
+    "entities"
+  ],
+  "settings": [
+    {
+      "key": "exposeDeviceStateSensors",
+      "type": "boolean",
+      "title": "Expose per-device state sensors",
+      "group": "Bluetooth",
+      "default": false,
+      "description": "Publish an extra Home Assistant text_sensor for each paired audio device showing its A2DP state (connected, connecting, disconnecting, disconnected)."
+    }
+  ],
+  "buttons": [
+    {
+      "id": "refreshDevices",
+      "group": "Bluetooth",
+      "title": "Refresh paired audio devices",
+      "label": "Refresh",
+      "description": "Rescan paired Bluetooth audio devices and update Home Assistant switches."
+    }
+  ],
+  "commands": [
+    {
+      "id": "connect",
+      "title": "Connect Bluetooth Audio"
+    },
+    {
+      "id": "disconnect",
+      "title": "Disconnect Bluetooth Audio"
+    },
+    {
+      "id": "toggle",
+      "title": "Toggle Bluetooth Audio"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+Bluetooth Audio Plugin for Kiosk Satellite
+Copyright 2026 tibohlami
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Non-Affiliation & Trademark Notice
+================================================================================
+
+This project is an independent, community-developed plugin for Kiosk Satellite.
+The author (tibohlami) and this plugin have no affiliation, association,
+authorization, endorsement, or official connection with Bluetooth SIG,
+Home Assistant, or the Kiosk Satellite project (jxlarrea).
+
+All product names, logos, and trademarks ("Bluetooth", "Home Assistant", etc.)
+remain the property of their respective owners and are used solely to identify
+the technologies and software with which this plugin interoperates.
+
+================================================================================
+Kiosk Satellite Plugin SDK & Template
+================================================================================
+
+Parts of the SDK interfaces, manifest utilities, and packaging toolchain in
+`sdk/`, `tools/`, and `package_plugin.py` are derived from the official
+Kiosk Satellite plugin template and SDK:
+- Kiosk Satellite (https://github.com/jxlarrea/kiosk-satellite)
+- Kiosk Satellite Plugin SDK / Template — Licensed under the Apache License 2.0

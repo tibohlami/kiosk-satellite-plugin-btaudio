@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: Apache-2.0
+package io.github.tibohlami.ksplugins.btaudio;
+
+import android.bluetooth.BluetoothA2dp;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.ParcelUuid;
+
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+import me.jxl.kiosk.plugins.KioskPlugin;
+import me.jxl.kiosk.plugins.PluginHost;
+
+/**
+ * Kiosk Satellite plugin that exposes a Home Assistant switch for each paired
+ * Bluetooth audio device (A2DP) and supports ks://plugin/... commands.
+ */
+public final class BtAudioPlugin implements KioskPlugin {
+    private static final String SWITCH_PREFIX = "bt_";
+    private static final String STATE_SENSOR_SUFFIX = "_state";
+    private static final String SENSOR_ACTIVE_KEY = "bt_audio_device";
+    private static final String SETTING_EXPOSE_STATE_SENSORS = "exposeDeviceStateSensors";
+    private static final String UUID_A2DP_SINK = "0000110b-0000-1000-8000-00805f9b34fb";
+    private static final String UUID_HANDSFREE = "0000111e-0000-1000-8000-00805f9b34fb";
+    private static final String UUID_HEADSET = "00001108-0000-1000-8000-00805f9b34fb";
+
+    private PluginHost host;
+    private Context appContext;
+    private BluetoothAdapter adapter;
+    private volatile BluetoothA2dp a2dpProxy;
+    private volatile boolean exposeDeviceStateSensors = false;
+    private volatile boolean stopped = false;
+    private BroadcastReceiver btReceiver;
+
+    private final Map<String, BluetoothDevice> switchKeyToDevice = new LinkedHashMap<>();
+    private final Set<String> publishedKeys = new HashSet<>();
+    private final Set<String> publishedStateSensorKeys = new HashSet<>();
+
+    private final BluetoothProfile.ServiceListener profileListener = new BluetoothProfile.ServiceListener() {
+        @Override
+        public void onServiceConnected(int profile, BluetoothProfile proxy) {
+            try {
+                if (stopped) return;
+                if (profile == BluetoothProfile.A2DP && proxy instanceof BluetoothA2dp) {
+                    a2dpProxy = (BluetoothA2dp) proxy;
+                    host.log("A2DP profile proxy connected");
+                    syncDevicesAndStates();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void onServiceDisconnected(int profile) {
+            try {
+                if (stopped) return;
+                if (profile == BluetoothProfile.A2DP) {
+                    a2dpProxy = null;
+                    host.log("A2DP profile proxy disconnected");
+                    syncDevicesAndStates();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    @Override
+    public void start(PluginHost host, Map<String, Object> settings) throws Exception {
+        this.host = host;
+        this.stopped = false;
+        applySettings(settings);
+        this.appContext = resolveAppContext();
+        this.adapter = BluetoothAdapter.getDefaultAdapter();
+
+        if (appContext != null && adapter != null) {
+            adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
+            registerReceiver();
+        } else {
+            host.status("Bluetooth adapter or Android context unavailable", true);
+        }
+
+        syncDevicesAndStates();
+    }
+
+    @Override
+    public void configure(Map<String, Object> settings) throws Exception {
+        applySettings(settings);
+        syncDevicesAndStates();
+    }
+
+    private void applySettings(Map<String, Object> settings) {
+        boolean val = false;
+        if (settings != null) {
+            Object raw = settings.get(SETTING_EXPOSE_STATE_SENSORS);
+            if (raw instanceof Boolean) {
+                val = (Boolean) raw;
+            } else if (raw != null) {
+                val = Boolean.parseBoolean(String.valueOf(raw));
+            }
+        }
+        this.exposeDeviceStateSensors = val;
+    }
+
+    @Override
+    public void execute(String command, Map<String, Object> arguments) throws Exception {
+        if ("connect".equals(command)) {
+            performA2dpAction("connect", extractTargetOverride(arguments));
+        } else if ("disconnect".equals(command)) {
+            performA2dpAction("disconnect", extractTargetOverride(arguments));
+        } else if ("toggle".equals(command)) {
+            performA2dpAction("toggle", extractTargetOverride(arguments));
+        }
+    }
+
+    @Override
+    public void onEvent(String event, Map<String, Object> payload) throws Exception {
+        if (event != null && event.startsWith("switch." + SWITCH_PREFIX) && payload != null) {
+            String key = event.substring("switch.".length());
+            BluetoothDevice dev = switchKeyToDevice.get(key);
+            if (dev != null) {
+                boolean on = Boolean.TRUE.equals(payload.get("on"));
+                performA2dpActionOnDevice(on ? "connect" : "disconnect", dev);
+            } else {
+                host.log("Unknown Bluetooth switch key: " + key);
+            }
+        } else if ("settings.button".equals(event) && payload != null) {
+            Object idObj = payload.get("id");
+            String runId = payload.get("run") != null ? String.valueOf(payload.get("run")) : null;
+            if ("refreshDevices".equals(idObj)) {
+                int count = syncDevicesAndStates();
+                if (runId != null) {
+                    host.setupResult(runId, "success", "Found " + count + " paired audio device(s).");
+                }
+            }
+        }
+    }
+
+    @Override
+    public void stop() throws Exception {
+        stopped = true;
+        if (appContext != null && btReceiver != null) {
+            try {
+                appContext.unregisterReceiver(btReceiver);
+            } catch (Throwable ignored) {
+            }
+            btReceiver = null;
+        }
+        if (adapter != null && a2dpProxy != null) {
+            try {
+                adapter.closeProfileProxy(BluetoothProfile.A2DP, a2dpProxy);
+            } catch (Throwable ignored) {
+            }
+            a2dpProxy = null;
+        }
+    }
+
+    private static String extractTargetOverride(Map<String, Object> arguments) {
+        if (arguments == null) return null;
+        Object arg = arguments.get("arg");
+        if (arg == null) arg = arguments.get("device");
+        if (arg == null) return null;
+        String s = String.valueOf(arg).trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    private synchronized int syncDevicesAndStates() {
+        if (stopped || host == null) return 0;
+        List<BluetoothDevice> audioDevices = getPairedAudioDevices();
+        BluetoothA2dp proxy = this.a2dpProxy;
+
+        Set<String> currentKeys = new HashSet<>();
+        Set<String> currentStateKeys = new HashSet<>();
+        switchKeyToDevice.clear();
+
+        String activeName = "None";
+        for (BluetoothDevice d : audioDevices) {
+            String key = toSwitchKey(d.getAddress());
+            currentKeys.add(key);
+            switchKeyToDevice.put(key, d);
+
+            String name = safeDeviceName(d);
+
+            int connState = BluetoothProfile.STATE_DISCONNECTED;
+            if (proxy != null) {
+                try {
+                    connState = proxy.getConnectionState(d);
+                } catch (Throwable ignored) {
+                }
+            }
+            boolean connected = (connState == BluetoothProfile.STATE_CONNECTED);
+            if (connected && "None".equals(activeName)) {
+                activeName = name;
+            }
+
+            host.publishSwitch(key, name, connected);
+            publishedKeys.add(key);
+
+            if (exposeDeviceStateSensors) {
+                String stateKey = key + STATE_SENSOR_SUFFIX;
+                currentStateKeys.add(stateKey);
+                host.publishTextSensor(stateKey, name + " State", formatConnectionState(connState));
+                publishedStateSensorKeys.add(stateKey);
+            }
+        }
+
+        // Remove switches for devices that are no longer paired
+        List<String> toRemove = new ArrayList<>();
+        for (String oldKey : publishedKeys) {
+            if (!currentKeys.contains(oldKey)) {
+                toRemove.add(oldKey);
+            }
+        }
+        for (String oldKey : toRemove) {
+            host.removeSwitch(oldKey);
+            publishedKeys.remove(oldKey);
+        }
+
+        // Remove per-device state sensors when disabled or unpaired
+        List<String> stateToRemove = new ArrayList<>();
+        for (String oldStateKey : publishedStateSensorKeys) {
+            if (!currentStateKeys.contains(oldStateKey)) {
+                stateToRemove.add(oldStateKey);
+            }
+        }
+        for (String oldStateKey : stateToRemove) {
+            host.removeTextSensor(oldStateKey);
+            publishedStateSensorKeys.remove(oldStateKey);
+        }
+
+        host.publishTextSensor(SENSOR_ACTIVE_KEY, "Active Audio Device", activeName);
+        if (audioDevices.isEmpty()) {
+            host.status("No paired Bluetooth audio devices found.", false);
+        } else {
+            StringBuilder sb = new StringBuilder();
+            sb.append("Detected audio devices (").append(audioDevices.size()).append("):\n");
+            for (BluetoothDevice d : audioDevices) {
+                String name = safeDeviceName(d);
+                boolean isConn = false;
+                if (proxy != null) {
+                    try {
+                        isConn = (proxy.getConnectionState(d) == BluetoothProfile.STATE_CONNECTED);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                sb.append("• ").append(name)
+                        .append(" (").append(d.getAddress()).append(")")
+                        .append(isConn ? " [Connected]" : "")
+                        .append("\n");
+            }
+            host.status(sb.toString().trim(), false);
+        }
+        return audioDevices.size();
+    }
+
+    private List<BluetoothDevice> getPairedAudioDevices() {
+        List<BluetoothDevice> result = new ArrayList<>();
+        if (adapter == null) return result;
+        try {
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            if (bonded != null) {
+                for (BluetoothDevice d : bonded) {
+                    if (isAudioDevice(d)) {
+                        result.add(d);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            host.log("Failed to list bonded devices: " + t.getMessage());
+        }
+        return result;
+    }
+
+    private static boolean isAudioDevice(BluetoothDevice device) {
+        try {
+            BluetoothClass btClass = device.getBluetoothClass();
+            if (btClass != null) {
+                if (btClass.getMajorDeviceClass() == BluetoothClass.Device.Major.AUDIO_VIDEO
+                        || btClass.hasService(BluetoothClass.Service.AUDIO)
+                        || btClass.hasService(BluetoothClass.Service.RENDER)) {
+                    return true;
+                }
+            }
+            ParcelUuid[] uuids = device.getUuids();
+            if (uuids != null) {
+                for (ParcelUuid u : uuids) {
+                    String s = u.toString().toLowerCase(Locale.ROOT);
+                    if (UUID_A2DP_SINK.equals(s) || UUID_HANDSFREE.equals(s) || UUID_HEADSET.equals(s)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static String safeDeviceName(BluetoothDevice device) {
+        if (device == null) return "Unknown";
+        String address = "Unknown";
+        try {
+            if (device.getAddress() != null) {
+                address = device.getAddress();
+            }
+        } catch (Throwable ignored) {
+        }
+        String raw = null;
+        try {
+            raw = device.getName();
+        } catch (Throwable ignored) {
+        }
+        return sanitizeName(raw, address);
+    }
+
+    private static String sanitizeName(String raw, String fallback) {
+        if (raw == null) return fallback;
+        String cleaned = raw.replaceAll("[\\p{Cntrl}]", " ").replaceAll("\\s+", " ").trim();
+        if (cleaned.isEmpty()) return fallback;
+        return cleaned.length() > 64 ? cleaned.substring(0, 64) : cleaned;
+    }
+
+    private static String toSwitchKey(String mac) {
+        String clean = mac == null ? "unknown" : mac.replaceAll("[^a-fA-F0-9]", "").toLowerCase(Locale.ROOT);
+        return SWITCH_PREFIX + clean;
+    }
+
+    private static String formatConnectionState(int state) {
+        switch (state) {
+            case BluetoothProfile.STATE_CONNECTED:
+                return "connected";
+            case BluetoothProfile.STATE_CONNECTING:
+                return "connecting";
+            case BluetoothProfile.STATE_DISCONNECTING:
+                return "disconnecting";
+            case BluetoothProfile.STATE_DISCONNECTED:
+            default:
+                return "disconnected";
+        }
+    }
+
+    private void performA2dpAction(String action, String query) {
+        List<BluetoothDevice> devices = getPairedAudioDevices();
+        BluetoothDevice target = null;
+        if (query != null && !query.isEmpty()) {
+            for (BluetoothDevice d : devices) {
+                if (d.getAddress().equalsIgnoreCase(query)) {
+                    target = d;
+                    break;
+                }
+            }
+            if (target == null) {
+                for (BluetoothDevice d : devices) {
+                    String devName = safeDeviceName(d);
+                    if (devName.toLowerCase(Locale.ROOT).contains(query.toLowerCase(Locale.ROOT))) {
+                        target = d;
+                        break;
+                    }
+                }
+            }
+        } else if (!devices.isEmpty()) {
+            BluetoothA2dp proxy = this.a2dpProxy;
+            if (("disconnect".equals(action) || "toggle".equals(action)) && proxy != null) {
+                for (BluetoothDevice d : devices) {
+                    try {
+                        int state = proxy.getConnectionState(d);
+                        if (state == BluetoothProfile.STATE_CONNECTED
+                                || state == BluetoothProfile.STATE_CONNECTING) {
+                            target = d;
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (target == null && "disconnect".equals(action)) {
+                    host.status("No Bluetooth audio device is currently connected", false);
+                    return;
+                }
+            }
+            if (target == null) {
+                target = devices.get(0);
+            }
+        }
+
+        if (target == null) {
+            String err = "Error: Paired audio device not found" + (query != null ? ": " + query : "");
+            host.status(err, true);
+            return;
+        }
+        performA2dpActionOnDevice(action, target);
+    }
+
+    private void performA2dpActionOnDevice(String action, BluetoothDevice device) {
+        if (adapter == null || !adapter.isEnabled()) {
+            host.status("Error: Bluetooth is unavailable or turned off", true);
+            return;
+        }
+        BluetoothA2dp proxy = this.a2dpProxy;
+        if (proxy == null) {
+            if (appContext != null) {
+                adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
+            }
+            host.status("Error: A2DP service not ready yet, try again in a second", true);
+            return;
+        }
+
+        try {
+            int state = proxy.getConnectionState(device);
+            String op = action;
+            if ("toggle".equals(action)) {
+                op = (state == BluetoothProfile.STATE_CONNECTED || state == BluetoothProfile.STATE_CONNECTING)
+                        ? "disconnect" : "connect";
+            }
+
+            Method m = proxy.getClass().getMethod(op, BluetoothDevice.class);
+            Object res = m.invoke(proxy, device);
+            boolean ok = Boolean.TRUE.equals(res);
+            String name = safeDeviceName(device);
+            String msg = (ok ? "Requested " : "Failed ") + op + " for " + name;
+            host.log(msg);
+            host.status(msg, !ok);
+            syncDevicesAndStates();
+        } catch (Throwable t) {
+            String err = "Error: " + (t.getCause() != null ? t.getCause().getMessage() : t.getMessage());
+            host.log("A2DP " + action + " exception: " + err);
+            host.status(err, true);
+        }
+    }
+
+    private void registerReceiver() {
+        if (appContext == null || btReceiver != null) return;
+        btReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                try {
+                    if (stopped || intent == null) return;
+                    String action = intent.getAction();
+                    if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)
+                            || BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)
+                            || BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
+                        syncDevicesAndStates();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        appContext.registerReceiver(btReceiver, filter);
+    }
+
+    private static Context resolveAppContext() {
+        try {
+            Class<?> atClass = Class.forName("android.app.ActivityThread");
+            Object app = atClass.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) {
+                return (Context) app;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+}
