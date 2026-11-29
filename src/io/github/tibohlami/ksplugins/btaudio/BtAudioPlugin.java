@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothHeadset;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
@@ -47,6 +48,7 @@ public final class BtAudioPlugin implements KioskPlugin {
     private Context appContext;
     private BluetoothAdapter adapter;
     private volatile BluetoothA2dp a2dpProxy;
+    private volatile BluetoothHeadset headsetProxy;
     private volatile boolean proxyRequested = false;
     private volatile boolean exposeDeviceStateSensors = false;
     private volatile boolean stopped = false;
@@ -76,6 +78,9 @@ public final class BtAudioPlugin implements KioskPlugin {
                     a2dpProxy = (BluetoothA2dp) proxy;
                     host.log("A2DP profile proxy connected");
                     scheduleSync();
+                } else if (profile == BluetoothProfile.HEADSET && proxy instanceof BluetoothHeadset) {
+                    headsetProxy = (BluetoothHeadset) proxy;
+                    host.log("Headset profile proxy connected");
                 }
             } catch (Throwable ignored) {
             }
@@ -89,6 +94,9 @@ public final class BtAudioPlugin implements KioskPlugin {
                     a2dpProxy = null;
                     host.log("A2DP profile proxy disconnected");
                     scheduleSync();
+                } else if (profile == BluetoothProfile.HEADSET) {
+                    headsetProxy = null;
+                    host.log("Headset profile proxy disconnected");
                 }
             } catch (Throwable ignored) {
             }
@@ -115,6 +123,7 @@ public final class BtAudioPlugin implements KioskPlugin {
         }
 
         this.proxyRequested = adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
+        adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.HEADSET);
         registerReceiver();
         syncDevicesAndStates();
     }
@@ -196,6 +205,13 @@ public final class BtAudioPlugin implements KioskPlugin {
             } catch (Throwable ignored) {
             }
             a2dpProxy = null;
+        }
+        if (adapter != null && headsetProxy != null) {
+            try {
+                adapter.closeProfileProxy(BluetoothProfile.HEADSET, headsetProxy);
+            } catch (Throwable ignored) {
+            }
+            headsetProxy = null;
         }
         proxyRequested = false;
         if (syncExecutor != null) {
@@ -513,28 +529,33 @@ public final class BtAudioPlugin implements KioskPlugin {
                 return;
             }
 
-            if (state == BluetoothProfile.STATE_CONNECTING || state == BluetoothProfile.STATE_DISCONNECTING) {
+            if (("connect".equals(op) && state == BluetoothProfile.STATE_CONNECTING)
+                    || ("disconnect".equals(op) && state == BluetoothProfile.STATE_DISCONNECTING)) {
                 host.log("Ignoring " + op + " while " + name + " is " + formatConnectionState(state));
                 host.status("Connection change already in progress for " + name + ".", false);
                 return;
             }
 
             String addr = device.getAddress();
+            String cooldownKey = addr != null ? (addr + ":" + op) : null;
             long now = SystemClock.elapsedRealtime();
             synchronized (this) {
-                Long prev = addr != null ? lastActionMsByAddress.get(addr) : null;
+                Long prev = cooldownKey != null ? lastActionMsByAddress.get(cooldownKey) : null;
                 if (prev != null && (now - prev) < ACTION_COOLDOWN_MS) {
                     host.log("Ignoring rapid repeat " + op + " for " + name);
                     return;
                 }
-                if (addr != null) {
-                    lastActionMsByAddress.put(addr, now);
+                if (cooldownKey != null) {
+                    lastActionMsByAddress.put(cooldownKey, now);
                 }
             }
 
             Method m = proxy.getClass().getMethod(op, BluetoothDevice.class);
             Object res = m.invoke(proxy, device);
             boolean ok = Boolean.TRUE.equals(res);
+            if ("disconnect".equals(op)) {
+                disconnectHeadsetIfConnected(device, name);
+            }
             String msg = (ok ? "Requested " : "Failed ") + op + " for " + name;
             host.log(msg);
             host.status(msg, !ok);
@@ -556,6 +577,22 @@ public final class BtAudioPlugin implements KioskPlugin {
                 userMsg = "Error: " + rawMsg;
             }
             host.status(userMsg, true);
+        }
+    }
+
+    private void disconnectHeadsetIfConnected(BluetoothDevice device, String name) {
+        BluetoothHeadset hfp = this.headsetProxy;
+        if (hfp == null) return;
+        try {
+            int hfpState = hfp.getConnectionState(device);
+            if (hfpState == BluetoothProfile.STATE_CONNECTED
+                    || hfpState == BluetoothProfile.STATE_CONNECTING) {
+                Method m = hfp.getClass().getMethod("disconnect", BluetoothDevice.class);
+                Object res = m.invoke(hfp, device);
+                host.log("Headset disconnect for " + name + ": " + Boolean.TRUE.equals(res));
+            }
+        } catch (Throwable t) {
+            host.log("Headset disconnect ignored for " + name + ": " + t.getMessage());
         }
     }
 
