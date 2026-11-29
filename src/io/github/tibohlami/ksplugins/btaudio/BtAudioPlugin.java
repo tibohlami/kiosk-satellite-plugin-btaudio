@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import me.jxl.kiosk.plugins.KioskPlugin;
 import me.jxl.kiosk.plugins.PluginHost;
@@ -45,10 +47,12 @@ public final class BtAudioPlugin implements KioskPlugin {
     private Context appContext;
     private BluetoothAdapter adapter;
     private volatile BluetoothA2dp a2dpProxy;
+    private volatile boolean proxyRequested = false;
     private volatile boolean exposeDeviceStateSensors = false;
     private volatile boolean stopped = false;
     private volatile String lastSyncError = null;
     private BroadcastReceiver btReceiver;
+    private ExecutorService syncExecutor;
 
     private final Map<String, BluetoothDevice> switchKeyToDevice = new LinkedHashMap<>();
     private final Set<String> publishedKeys = new HashSet<>();
@@ -59,11 +63,19 @@ public final class BtAudioPlugin implements KioskPlugin {
         @Override
         public void onServiceConnected(int profile, BluetoothProfile proxy) {
             try {
-                if (stopped) return;
+                if (stopped) {
+                    if (adapter != null && proxy != null) {
+                        try {
+                            adapter.closeProfileProxy(profile, proxy);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    return;
+                }
                 if (profile == BluetoothProfile.A2DP && proxy instanceof BluetoothA2dp) {
                     a2dpProxy = (BluetoothA2dp) proxy;
                     host.log("A2DP profile proxy connected");
-                    syncDevicesAndStates();
+                    scheduleSync();
                 }
             } catch (Throwable ignored) {
             }
@@ -76,7 +88,7 @@ public final class BtAudioPlugin implements KioskPlugin {
                 if (profile == BluetoothProfile.A2DP) {
                     a2dpProxy = null;
                     host.log("A2DP profile proxy disconnected");
-                    syncDevicesAndStates();
+                    scheduleSync();
                 }
             } catch (Throwable ignored) {
             }
@@ -87,6 +99,12 @@ public final class BtAudioPlugin implements KioskPlugin {
     public void start(PluginHost host, Map<String, Object> settings) throws Exception {
         this.host = host;
         this.stopped = false;
+        this.proxyRequested = false;
+        this.syncExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "BtAudioPlugin-Sync");
+            t.setDaemon(true);
+            return t;
+        });
         applySettings(settings);
         this.appContext = resolveAppContext();
         this.adapter = resolveBluetoothAdapter(appContext);
@@ -96,7 +114,7 @@ public final class BtAudioPlugin implements KioskPlugin {
             return;
         }
 
-        adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
+        this.proxyRequested = adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
         registerReceiver();
         syncDevicesAndStates();
     }
@@ -179,8 +197,29 @@ public final class BtAudioPlugin implements KioskPlugin {
             }
             a2dpProxy = null;
         }
+        proxyRequested = false;
+        if (syncExecutor != null) {
+            syncExecutor.shutdownNow();
+            syncExecutor = null;
+        }
         synchronized (this) {
             lastActionMsByAddress.clear();
+        }
+    }
+
+    private void scheduleSync() {
+        ExecutorService exec = this.syncExecutor;
+        if (stopped || exec == null) return;
+        try {
+            exec.execute(() -> {
+                try {
+                    if (!stopped) {
+                        syncDevicesAndStates();
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
         }
     }
 
@@ -451,8 +490,8 @@ public final class BtAudioPlugin implements KioskPlugin {
         }
         BluetoothA2dp proxy = this.a2dpProxy;
         if (proxy == null) {
-            if (appContext != null) {
-                adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
+            if (!proxyRequested && appContext != null) {
+                proxyRequested = adapter.getProfileProxy(appContext, profileListener, BluetoothProfile.A2DP);
             }
             host.status("Error: A2DP service not ready yet, try again in a second", true);
             return;
@@ -531,7 +570,7 @@ public final class BtAudioPlugin implements KioskPlugin {
                     if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)
                             || BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)
                             || BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
-                        syncDevicesAndStates();
+                        scheduleSync();
                     }
                 } catch (Throwable ignored) {
                 }

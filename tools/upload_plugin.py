@@ -5,7 +5,7 @@ Upload and install a Kiosk Satellite plugin ZIP via the Remote API.
 Usage:
     python3 tools/upload_plugin.py --host 192.168.1.50 --password secret
     python3 tools/upload_plugin.py --host 192.168.1.50:2324 -p secret --enable
-    python3 tools/upload_plugin.py dist/kiosk-satellite-frigate-1.0.2.zip --host 192.168.1.50 -p secret
+    python3 tools/upload_plugin.py dist/kiosk-satellite-bt-audio-1.0.2.zip --host 192.168.1.50 -p secret
 """
 
 import argparse
@@ -233,8 +233,8 @@ def main():
         # Find our plugin in the installed list
         installed_plugin = None
         for p in plugins:
-            # Match by zip file name or match frigate ID
-            if p.get("id") == "kiosk-satellite-frigate" or "frigate" in p.get("id", "").lower():
+            # Match by plugin ID
+            if p.get("id") == "kiosk-satellite-bt-audio" or "bt-audio" in p.get("id", "").lower():
                 installed_plugin = p
                 break
 
